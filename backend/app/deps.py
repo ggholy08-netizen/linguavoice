@@ -49,15 +49,49 @@ def get_unlock_limiter() -> RateLimiter:
     return RateLimiter(5)  # 5 code attempts per minute per client: no guessing
 
 
+LIVE_API_VERSIONS = ("v1beta", "v1alpha")  # tried in this order; the SDK's own default (v1) has no Live endpoint
+
+
+class _LiveConnect:
+    """Async context manager: opens a Gemini Live session, trying the next API version if Google answers 404."""
+
+    def __init__(self, key: str, model: str, config):
+        self.key, self.model, self.config, self._cm = key, model, config, None
+
+    async def __aenter__(self):
+        import logging
+        log = logging.getLogger("linguavoice.mentor")
+        last = None
+        for version in LIVE_API_VERSIONS:
+            cm = _live_client(self.key, version).aio.live.connect(model=self.model, config=self.config)
+            try:
+                session = await cm.__aenter__()
+            except Exception as e:  # noqa: BLE001 — Google's errors vary by SDK version
+                last = e
+                log.warning("Gemini Live %s/%s: %s", version, self.model, str(e)[:300])
+                if "404" in str(e):
+                    continue  # this API version has no Live endpoint for us: try the next one
+                raise
+            self._cm = cm
+            log.info("Gemini Live connected via %s (%s)", version, self.model)
+            return session
+        raise last
+
+    async def __aexit__(self, *exc):
+        if self._cm is not None:
+            return await self._cm.__aexit__(*exc)
+        return False
+
+
 def get_live_connect():
     """Returns connect(model, config) -> async context manager of a Gemini Live session. Replaced in tests."""
-    from google import genai
     s = get_settings()
-    client = _live_client(s.gemini_live_api_key or s.gemini_api_key)
-    return lambda model, config: client.aio.live.connect(model=model, config=config)
+    key = s.gemini_live_api_key or s.gemini_api_key
+    return lambda model, config: _LiveConnect(key, model, config)
 
 
 @lru_cache
-def _live_client(key: str):
+def _live_client(key: str, api_version: str = "v1beta"):
     from google import genai
-    return genai.Client(api_key=key)
+    from google.genai import types
+    return genai.Client(api_key=key, http_options=types.HttpOptions(api_version=api_version))
